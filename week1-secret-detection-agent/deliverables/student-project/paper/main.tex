@@ -3,13 +3,14 @@
 % submission, replace the documentclass/preamble with the current official
 % UAI author kit (see assignment Section 13) and re-check formatting.
 \documentclass[11pt]{article}
+\usepackage{amsmath}
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{hyperref}
 \usepackage[margin=1in]{geometry}
 
 \title{Deciding Under Uncertainty: A Bayesian Agent for Secret-Scanner Triage}
-\author{[Your Name]}
+\author{Mir Hussain Ali}
 \date{August 2026}
 
 \begin{document}
@@ -20,12 +21,14 @@ Automated secret scanners flag strings in code commits that look like credential
 \end{abstract}
 
 \section{Introduction}
-[Motivate the problem: scanners generate more flags than teams can manually triage; both missed live secrets and false-positive fatigue are real, asymmetric costs. State the one-sentence problem form: ``The agent observes a string flagged by a secret scanner. It must select ignore, verify, or remove because whether the string is a live, exploitable credential is not known.'']
+Modern secret-scanning tools — regex- and entropy-based detectors built into CI pipelines, code hosts, and dedicated products — routinely flag far more strings than any team can manually review. Every flag forces a decision under incomplete information: the scanner can tell you a string \emph{looks like} a credential, but it cannot tell you whether that credential is currently live and exploitable, already expired or rotated, or simply a test fixture that was never real to begin with. The two failure directions are asymmetric. Missing a genuinely live secret can lead directly to account or service compromise. Over-escalating every flag produces alert fatigue, and teams that get flooded with false alarms tend to start ignoring the scanner altogether — which reintroduces the original risk through a different door.
+
+This is, in miniature, exactly the kind of decision problem this course is about: \emph{the agent observes a string flagged by a secret scanner. It must select ignore, verify, or remove because whether the string is a live, exploitable credential is not known.} Rather than asking a large language model to make this call implicitly, we make the belief update explicit: a prior probability over the hidden state, a small set of observable evidence variables with labeled (if assumed) likelihoods, a Bayesian update to a posterior probability, and a cost-aware threshold policy that converts that probability into one of three concrete actions. This paper describes that agent, the assumptions it currently rests on, a synthetic test of its behavior across 32 cases and two competing policies, and the specific points where it is most likely wrong.
 
 \section{Related Work and User Discussions}
 Prior large-scale measurement work has shown secret leakage on public code hosting platforms to be pervasive and persistent rather than a solved problem \cite{meli2019bad}. Industry reporting suggests the volume of leaked secrets has continued to grow year over year \cite{gitguardian2024state}, and platform vendors have continued expanding native detection coverage, including partial live-validity checks for some credential types \cite{github2026scanning}. Recent tool-building work has explored combining multiple context signals (key content, file context, project structure) to reduce false positives \cite{argus2026}.
 
-[Insert summary of real Reddit/X community answers here once discussions in Sections 5--6 are complete. Note explicitly which assumptions below were confirmed, contradicted, or refined by practitioners.]
+\emph{Status note:} this section is intentionally incomplete. The literature above informs the model's structure, but the specific likelihood values in Section~4 have not yet been checked against practitioners who actually triage secret-scanner alerts. Reddit and X discussions with security and DevOps practitioners are planned but not yet conducted at the time of this draft; this paper does not claim community validation it has not received, and Section~7 (Conclusion) lists the specific questions those discussions are meant to answer.
 
 \section{Agent Design}
 \textbf{Input:} a scanner finding described by three evidence variables — format-match strength (\texttt{exact\_provider\_pattern}, \texttt{generic\_high\_entropy}, \texttt{placeholder\_pattern}), file path context (\texttt{prod\_or\_config}, \texttt{test\_or\_fixture}, \texttt{docs\_or\_readme}), and commit recency (\texttt{under\_24h}, \texttt{1\_to\_30\_days}, \texttt{over\_30\_days}).
@@ -41,7 +44,43 @@ Prior large-scale measurement work has shown secret leakage on public code hosti
 \textbf{Policy:} two threshold policies were tested — Standard (ignore $<15\%$, verify 15--60\%, remove $>60\%$) and Conservative (ignore $<8\%$, verify 8--45\%, remove $>45\%$) — plus an ``always verify'' baseline that ignores the model entirely.
 
 \section{Probability Model}
-[Reproduce the worked example from \texttt{decisions/probability-decision-record.md}: prior odds, per-evidence likelihood ratios, posterior odds, posterior probability, and the resulting action.]
+We illustrate the update with one worked case: a flagged string matching an \texttt{exact\_provider\_pattern}, found in a file under a \texttt{test\_or\_fixture} path, committed \texttt{over\_30\_days} ago.
+
+\textbf{Prior.} $P(\text{live}) = 0.15$, $P(\text{not\_live}) = 0.85$ (assumed base rate for regex/entropy scanner flags), giving prior odds $O_0 = 0.15/0.85 \approx 0.176$.
+
+\textbf{Likelihood ratios} (assumed; see Table~\ref{tab:likelihoods} and \texttt{src/agent.py}):
+\begin{itemize}
+\item Format (\texttt{exact\_provider\_pattern}): $LR = 0.80/0.30 \approx 2.67$ — favors \texttt{live}
+\item Path (\texttt{test\_or\_fixture}): $LR = 0.10/0.55 \approx 0.18$ — favors \texttt{not\_live}
+\item Recency (\texttt{over\_30\_days}): $LR = 0.15/0.40 = 0.375$ — favors \texttt{not\_live}
+\end{itemize}
+
+\textbf{Posterior odds:} $O_0 \times 2.67 \times 0.18 \times 0.375 \approx 0.0317$
+
+\textbf{Posterior probability:} $P(\text{live}) = 0.0317 / 1.0317 \approx 3.1\%$
+
+\textbf{Decision:} $3.1\% < 15\%$, so the Standard policy selects \texttt{ignore}. This example illustrates a general property of the model worth flagging early: a single strong piece of evidence for \texttt{live} (an exact format match) can be fully overridden by two weaker pieces of evidence against it, because the naive-Bayes update multiplies likelihood ratios rather than averaging them. Whether that is the correct behavior, or an artifact of poorly calibrated likelihoods, is one of the open questions this project has not yet resolved (Section~7).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+Evidence & $P(\cdot \mid \text{live})$ & $P(\cdot \mid \text{not\_live})$ \\
+\midrule
+Format: exact\_provider\_pattern & 0.80 & 0.30 \\
+Format: generic\_high\_entropy & 0.15 & 0.40 \\
+Format: placeholder\_pattern & 0.05 & 0.30 \\
+Path: prod\_or\_config & 0.75 & 0.25 \\
+Path: test\_or\_fixture & 0.10 & 0.55 \\
+Path: docs\_or\_readme & 0.15 & 0.20 \\
+Recency: under\_24h & 0.50 & 0.30 \\
+Recency: 1\_to\_30\_days & 0.35 & 0.30 \\
+Recency: over\_30\_days & 0.15 & 0.40 \\
+\bottomrule
+\end{tabular}
+\caption{Assumed likelihoods used by the agent (\texttt{src/agent.py}). None of these values are measured; all are labeled assumptions pending practitioner review.}
+\label{tab:likelihoods}
+\end{table}
 
 \section{Test Method}
 32 simulated cases were generated: a full $3\times3\times3$ grid over the three evidence variables (27 cases) plus 5 hand-picked cases probing conflicting evidence and near-threshold probabilities. For each case, a ``true'' hidden state was sampled stochastically using the model's own computed $P(\text{live})$ as the generating probability — a standard technique for synthetic testing in the absence of real labeled data, but a limitation discussed below. All three policies were run on the identical 32 cases (seed=7, reproducible via \texttt{experiments/run\_experiment.py}).
@@ -71,7 +110,15 @@ Five highest-cost cases under the Standard policy were examined (full detail in 
 The likelihoods driving this model are explicitly \emph{assumed}, not measured from real scanner logs or a labeled dataset — this is the single largest limitation and is flagged throughout the repository rather than hidden. The naive-Bayes independence assumption across the three evidence variables is almost certainly false in practice (e.g., file path and commit recency may be correlated with each other, not just with the hidden state). The synthetic test set generates ``true'' labels from the model's own output probability, which cannot detect systematic miscalibration in the model itself — only real labeled incidents (or the outcome of actually verifying flagged secrets) can do that. The ``remove'' action has real-world consequences (revoking or rotating a credential still in legitimate use) and should always route through a human confirmation step in any real deployment, not be fully automated. No real secrets, real repository data, or real personal data were used in this exercise; all evidence and outcomes are simulated.
 
 \section{Conclusion and New Questions}
-[Summarize once real community discussion feedback (Section 6) is incorporated. Open questions to address: (1) is commit recency actually predictive, or should it be dropped per community feedback; (2) what hidden state, if any, is missing (e.g., ``live but already rotated''); (3) should the independence assumption be relaxed with a small correlation term between path and recency.]
+We designed a small Bayesian agent for the secret-scanner triage decision, made its belief update and cost structure explicit rather than implicit, and tested it on 32 synthetic cases. The main empirical result available at this stage is a policy comparison, not a validated model: a more conservative decision threshold eliminated the missed-live-secret failures seen under a looser threshold, at lower total cost than a naive ``verify everything'' baseline, on data generated by the model's own assumptions. That last clause matters — this result shows the policy comparison is internally consistent, not that the underlying likelihoods are correct.
+
+Three concrete open questions follow directly from the limitations above, and are the specific things the planned Reddit and X discussions (Section~3, Section~5 of the assignment) are meant to answer, not just generally motivate:
+\begin{enumerate}
+\item Is commit recency actually predictive of live/not-live status in practitioners' real experience, or is it a plausible-sounding assumption that should be dropped or reweighted?
+\item Is there a hidden state missing from this model — in particular, ``was live but has since been rotated,'' which behaves differently from both \texttt{live} and \texttt{not\_live} for the purposes of cost (a rotated secret found today is not urgent, but treating it identically to a never-live fixture may still be wrong)?
+\item Is the naive independence assumption between file path and commit recency defensible, or are these two evidence variables correlated with each other (not just with the hidden state) in ways that would require a joint likelihood rather than a product of two marginals?
+\end{enumerate}
+This paper is deliberately published before those questions are answered, so that the record shows what the model looked like before practitioner feedback and what specifically changes afterward.
 
 \section*{AI Use Statement}
 An AI assistant was used to draft this preprint skeleton, propose the probability model structure, generate the simulated test cases, and run the accompanying experiment code. All numeric assumptions are explicitly labeled; the author is responsible for verifying citations, checking AI-suggested likelihoods against real community input, and confirming all reported test results were actually run (they were — see \texttt{experiments/run\_experiment.py} and \texttt{results/}).
