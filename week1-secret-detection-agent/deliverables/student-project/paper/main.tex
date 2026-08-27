@@ -1,0 +1,82 @@
+% Preprint skeleton, UAI-style course paper.
+% NOTE: This uses a plain article class as a placeholder. Before final
+% submission, replace the documentclass/preamble with the current official
+% UAI author kit (see assignment Section 13) and re-check formatting.
+\documentclass[11pt]{article}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage[margin=1in]{geometry}
+
+\title{Deciding Under Uncertainty: A Bayesian Agent for Secret-Scanner Triage}
+\author{[Your Name]}
+\date{August 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Automated secret scanners flag strings in code commits that look like credentials, but cannot themselves confirm whether a flagged string is a live, exploitable secret or a false positive (a test fixture, placeholder, or already-rotated key). We frame this as a decision problem under hidden state and design a small agent that maintains an explicit probabilistic belief over ``live'' vs. ``not live,'' updates that belief from three observable evidence variables (format-match strength, file path context, and commit recency) using a naive-Bayes update, and selects one of three actions (ignore, verify, remove) via a cost-aware threshold policy. On 32 simulated test cases, a more conservative threshold policy eliminated all missed-live-secret failures observed under a looser policy, at a lower total cost than a ``verify everything'' baseline. We report the model, the test results, five analyzed failure cases, and open questions about the model's independence assumption and its reliance on assumed rather than measured likelihoods.
+\end{abstract}
+
+\section{Introduction}
+[Motivate the problem: scanners generate more flags than teams can manually triage; both missed live secrets and false-positive fatigue are real, asymmetric costs. State the one-sentence problem form: ``The agent observes a string flagged by a secret scanner. It must select ignore, verify, or remove because whether the string is a live, exploitable credential is not known.'']
+
+\section{Related Work and User Discussions}
+Prior large-scale measurement work has shown secret leakage on public code hosting platforms to be pervasive and persistent rather than a solved problem \cite{meli2019bad}. Industry reporting suggests the volume of leaked secrets has continued to grow year over year \cite{gitguardian2024state}, and platform vendors have continued expanding native detection coverage, including partial live-validity checks for some credential types \cite{github2026scanning}. Recent tool-building work has explored combining multiple context signals (key content, file context, project structure) to reduce false positives \cite{argus2026}.
+
+[Insert summary of real Reddit/X community answers here once discussions in Sections 5--6 are complete. Note explicitly which assumptions below were confirmed, contradicted, or refined by practitioners.]
+
+\section{Agent Design}
+\textbf{Input:} a scanner finding described by three evidence variables — format-match strength (\texttt{exact\_provider\_pattern}, \texttt{generic\_high\_entropy}, \texttt{placeholder\_pattern}), file path context (\texttt{prod\_or\_config}, \texttt{test\_or\_fixture}, \texttt{docs\_or\_readme}), and commit recency (\texttt{under\_24h}, \texttt{1\_to\_30\_days}, \texttt{over\_30\_days}).
+
+\textbf{Hidden state:} whether the flagged string is currently a live, exploitable credential (\texttt{live}) or not (\texttt{not\_live}).
+
+\textbf{Belief:} $P(\text{live})$, updated from a prior of 0.15 (assumed) via a naive-Bayes combination of the three evidence likelihood ratios (all assumed; see Table~\ref{tab:likelihoods} and \texttt{src/agent.py}).
+
+\textbf{Actions:} ignore, verify, remove.
+
+\textbf{Cost:} a missed live secret (ignore when live) costs 10; a wasted remove (remove when not\_live) costs 3; verify costs 1 regardless of ground truth; correct ignore or correct remove costs 0.
+
+\textbf{Policy:} two threshold policies were tested — Standard (ignore $<15\%$, verify 15--60\%, remove $>60\%$) and Conservative (ignore $<8\%$, verify 8--45\%, remove $>45\%$) — plus an ``always verify'' baseline that ignores the model entirely.
+
+\section{Probability Model}
+[Reproduce the worked example from \texttt{decisions/probability-decision-record.md}: prior odds, per-evidence likelihood ratios, posterior odds, posterior probability, and the resulting action.]
+
+\section{Test Method}
+32 simulated cases were generated: a full $3\times3\times3$ grid over the three evidence variables (27 cases) plus 5 hand-picked cases probing conflicting evidence and near-threshold probabilities. For each case, a ``true'' hidden state was sampled stochastically using the model's own computed $P(\text{live})$ as the generating probability — a standard technique for synthetic testing in the absence of real labeled data, but a limitation discussed below. All three policies were run on the identical 32 cases (seed=7, reproducible via \texttt{experiments/run\_experiment.py}).
+
+\section{Results}
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrl}
+\toprule
+Policy & Total cost & Missed live secrets & Wasted removes & Ignore/Verify/Remove counts \\
+\midrule
+Standard (15\%/60\%) & 26 & 2 & 0 & 23 / 6 / 3 \\
+Conservative (8\%/45\%) & 12 & 0 & 0 & 17 / 12 / 3 \\
+Baseline: always verify & 32 & 0 & 0 & 0 / 32 / 0 \\
+\bottomrule
+\end{tabular}
+\caption{Results across 32 simulated test cases (see \texttt{results/metrics.md}).}
+\label{tab:results}
+\end{table}
+
+The Conservative policy achieved the lowest total cost and zero missed live secrets, at the price of routing more cases to manual verification than the Standard policy. The always-verify baseline never misses a live secret by construction, but incurs the highest total cost because every case costs at least 1, with no cases resolved automatically.
+
+\section{Failure Analysis}
+Five highest-cost cases under the Standard policy were examined (full detail in \texttt{results/failure\_analysis.md}). Two were named \emph{Missed-Leak Failures}: an \texttt{exact\_provider\_pattern} match (strong evidence for \texttt{live}) was outweighed by \texttt{test\_or\_fixture}/\texttt{docs\_or\_readme} path and older recency evidence enough to drop the posterior under the 15\% ignore threshold. This is the highest-cost failure type (cost 10) because a real live credential remains unaddressed, versus a bounded, small cost for over-verifying (cost 1) or over-removing (cost 3) a false positive.
+
+\section{Limitations, Ethics, and Human Control}
+The likelihoods driving this model are explicitly \emph{assumed}, not measured from real scanner logs or a labeled dataset — this is the single largest limitation and is flagged throughout the repository rather than hidden. The naive-Bayes independence assumption across the three evidence variables is almost certainly false in practice (e.g., file path and commit recency may be correlated with each other, not just with the hidden state). The synthetic test set generates ``true'' labels from the model's own output probability, which cannot detect systematic miscalibration in the model itself — only real labeled incidents (or the outcome of actually verifying flagged secrets) can do that. The ``remove'' action has real-world consequences (revoking or rotating a credential still in legitimate use) and should always route through a human confirmation step in any real deployment, not be fully automated. No real secrets, real repository data, or real personal data were used in this exercise; all evidence and outcomes are simulated.
+
+\section{Conclusion and New Questions}
+[Summarize once real community discussion feedback (Section 6) is incorporated. Open questions to address: (1) is commit recency actually predictive, or should it be dropped per community feedback; (2) what hidden state, if any, is missing (e.g., ``live but already rotated''); (3) should the independence assumption be relaxed with a small correlation term between path and recency.]
+
+\section*{AI Use Statement}
+An AI assistant was used to draft this preprint skeleton, propose the probability model structure, generate the simulated test cases, and run the accompanying experiment code. All numeric assumptions are explicitly labeled; the author is responsible for verifying citations, checking AI-suggested likelihoods against real community input, and confirming all reported test results were actually run (they were — see \texttt{experiments/run\_experiment.py} and \texttt{results/}).
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
